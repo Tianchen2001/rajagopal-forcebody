@@ -56,6 +56,7 @@ else:
     f0, f1 = args.skip, T - args.skip
 keep = slice(f0, f1)
 q, qd, qdd, F, C, M, tau, ok = (x[keep] for x in (q, qd, qdd, F, C, M, tau, ok))
+tau_label = tau.copy()   # ForceBody labels, kept because --regen / --paired replace tau with their own feed-forward
 print(f"using frames {f0}..{f1 - 1} of {T} ({f0} dropped at the start, {T - f1} at the end): {(f1 - f0) * dt:.2f} s")
 T = q.shape[0]
 
@@ -429,5 +430,6 @@ print(f"  {'wn':>4} " + " ".join(f"{'N=' + str(N_):>9}" for N_ in LOGSTEPS))
 for wn, elog in growth_rows:
     print(f"  {wn:4.1f} " + " ".join(f"{elog[N_]:9.1e}" if np.isfinite(elog[N_]) else f"{'-':>9}" for N_ in LOGSTEPS))
 if args.out:
-    np.savez(args.out, frame0=f0, frame1=f1, tau_mj=tau_mj, dof_names=np.array(names), q_ref=q, cop_ref=C, v_belt=np.zeros(3) if v_belt is None else v_belt, **res)
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    np.savez(args.out, frame0=f0, frame1=f1, dt=dt, ok=ok, tau_label=tau_label, tau_ff=tau, tau_mj=tau_mj, dof_names=np.array(names), q_ref=q, cop_ref=C, v_belt=np.zeros(3) if v_belt is None else v_belt, **res)
     print("saved", args.out)
