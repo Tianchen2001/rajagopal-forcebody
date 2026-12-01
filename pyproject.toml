@@ -1,0 +1,25 @@
+[project]
+name = "rajagopal-forcebody"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Tianchen Wang", email = "tw17@illinois.edu" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "imageio>=2.38.2",
+    "imageio-ffmpeg>=0.8.2",
+    "matplotlib>=3.11.2",
+    "mujoco>=4.0.1",
+    "nimblephysics==0.10.52.1",
+    "numpy<2",
+    "scipy>=1.17.1",
+]
+
+[project.scripts]
+rajagopal-forcebody = "rajagopal_forcebody:main"
+
+[build-system]
+requires = ["uv_build>=0.12.5,<0.13.0"]
+build-backend = "uv_build"
