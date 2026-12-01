@@ -22,6 +22,8 @@ ap.add_argument("--zeta", type=float, default=1.0)
 ap.add_argument("--substeps", type=int, default=10)
 ap.add_argument("--wn_locked", type=float, default=50.0, help="PD frequency for coordinates that are constant in the clip (locked in the osim); 0 = treat like the others")
 ap.add_argument("--integrator", default="RK4", choices=["Euler", "RK4", "implicitfast"])
+ap.add_argument("--skip", type=int, default=-1, help="frames dropped at each end of the clip; -1 (default) drops the leading and trailing frames that ForceBody flags as not tau_frame_ok (edge frames are not usable: qd_gt is exactly 0 on frame 0)")
+ap.add_argument("--regen", action="store_true", help="control experiment: replace qd/qdd by derivatives of a cubic spline through q_gt and regenerate the feed-forward torques with this model's own inverse dynamics at every sim step (zero model mismatch, zero q/qdd inconsistency)")
 ap.add_argument("--belt", default="none", choices=["none", "auto"], help="auto: estimate the treadmill belt velocity from the stance feet and move the clip to the belt frame (overground walking)")
 ap.add_argument("--belt_v", type=float, nargs=3, default=None, help="belt velocity in the lab frame [m/s], overrides --belt auto")
 ap.add_argument("--out", default=None)
@@ -45,6 +47,14 @@ ok = z["tau_frame_ok"].astype(bool)
 dt = float(z["dt"])
 T = q.shape[0]
 bodies = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, str(b)) for b in z["contact_bodies"]]
+if args.skip < 0:
+    f0, f1 = int(np.argmax(ok)), T - int(np.argmax(ok[::-1]))
+else:
+    f0, f1 = args.skip, T - args.skip
+keep = slice(f0, f1)
+q, qd, qdd, F, C, M, tau, ok = (x[keep] for x in (q, qd, qdd, F, C, M, tau, ok))
+print(f"using frames {f0}..{f1 - 1} of {T} ({f0} dropped at the start, {T - f1} at the end): {(f1 - f0) * dt:.2f} s")
+T = q.shape[0]
 
 # ---- optional: treadmill -> overground (Galilean change of frame; forces, torques and accelerations are unchanged) ----
 v_belt = None
@@ -131,6 +141,33 @@ for g, idx in GROUPS.items():
     e = err[ok][:, idx]
     print(f"  {g:6s} rmse {np.sqrt((e**2).mean()):8.4f}  max {np.abs(e).max():8.4f}  label rms {np.sqrt((tau[ok][:, idx]**2).mean()):8.3f}")
 
+# ---- optional control: fully self-consistent feed-forward ------------------------------------
+tau_sub = None
+if args.regen:
+    from scipy.interpolate import CubicSpline
+
+    tgrid = np.arange(T) * dt
+    spl = CubicSpline(tgrid, q, axis=0)
+    qdd_data = qdd
+    qd, qdd = spl(tgrid, 1), spl(tgrid, 2)
+    tau_sub = np.zeros((T - 1, args.substeps, n))
+    q_sub, qd_sub = np.zeros((T - 1, args.substeps, n)), np.zeros((T - 1, args.substeps, n))
+    for t in range(T - 1):
+        for k in range(args.substeps):
+            a = k / args.substeps
+            ts = tgrid[t] + a * dt
+            q_sub[t, k], qd_sub[t, k] = spl(ts), spl(ts, 1)
+            Q, V, A, G = expand(q_sub[t, k], qd_sub[t, k], spl(ts, 2))
+            d.qpos[:], d.qvel[:], d.qacc[:] = Q, V, A
+            mujoco.mj_inverse(m, d)
+            tau_sub[t, k] = G.T @ (d.qfrc_inverse - wrench_qfrc((1 - a) * F[t] + a * F[t + 1], (1 - a) * MO[t] + a * MO[t + 1]))
+    dtau = tau_sub[:, 0] - tau[:-1]
+    print("\n[regen] feed-forward regenerated from spline(q_gt) with this model: regenerated minus label torque (all frames)")
+    for g, idx in GROUPS.items():
+        print(f"  {g:6s} rms diff {np.sqrt((dtau[:, idx]**2).mean()):8.3f}  label rms {np.sqrt((tau[:-1][:, idx]**2).mean()):8.3f}")
+    print(f"  qdd: corr(spline, qdd_gt) = {np.corrcoef(qdd[:, 6:].ravel(), qdd_data[:, 6:].ravel())[0, 1]:.4f}")
+    tau = np.concatenate([tau_sub[:, 0], tau_sub[-1:, -1]])
+
 # ---- 2) forward ---------------------------------------------------------------------------
 m.opt.disableflags = int(mujoco.mjtDisableBit.mjDSBL_CONTACT)
 h = dt / args.substeps
@@ -155,7 +192,7 @@ def reduced_mass():
 ROT = [i for i in range(n) if i not in (3, 4, 5)]
 LOCKED = [i for i in range(n) if np.ptp(q[:, i]) < 1e-6]
 print(f"\nlocked coordinates (constant in the clip, held with wn {args.wn_locked} Hz): {', '.join(names[i] for i in LOCKED) or 'none'}")
-print(f"[forward] feed-forward labels + measured wrench, PD wn [Hz] (zeta {args.zeta}), {args.integrator}, dt {h*1e3:.2f} ms, {T*dt:.2f} s")
+print(f"[forward] feed-forward {'regenerated torques' if args.regen else 'labels'} + measured wrench, PD wn [Hz] (zeta {args.zeta}), {args.integrator}, dt {h*1e3:.2f} ms, {T*dt:.2f} s")
 print(f"  {'wn':>4} {'survived':>9} | {'joint rms':>10} {'joint max':>10} {'root pos rms':>13} | PD torque rms / label rms: " + " ".join(f"{g:>13}" for g in GROUPS))
 res = {}
 for wn in args.wn:
@@ -177,8 +214,10 @@ for wn in args.wn:
             # cubic Hermite reference between frames (linear interpolation of q leaves an O(dt^2) position error that kp amplifies)
             q_ref = (2 * a**3 - 3 * a**2 + 1) * q[t] + (a**3 - 2 * a**2 + a) * dt * qd[t] + (-2 * a**3 + 3 * a**2) * q[t + 1] + (a**3 - a**2) * dt * qd[t + 1]
             qd_ref = ((6 * a**2 - 6 * a) * q[t] + (3 * a**2 - 4 * a + 1) * dt * qd[t] + (-6 * a**2 + 6 * a) * q[t + 1] + (3 * a**2 - 2 * a) * dt * qd[t + 1]) / dt
+            if tau_sub is not None:
+                q_ref, qd_ref = q_sub[t, k], qd_sub[t, k]
             u_pd = Mred @ (kp * (q_ref - d.qpos[adr]) + kd * (qd_ref - d.qvel[adr])) if use_pd else np.zeros(n)
-            d.ctrl[act] = lerp(tau) + u_pd
+            d.ctrl[act] = (tau_sub[t, k] if tau_sub is not None else lerp(tau)) + u_pd
             mujoco.mj_kinematics(m, d)
             mujoco.mj_comPos(m, d)  # mj_applyFT needs up-to-date Jacobians
             d.qfrc_applied[:] = wrench_qfrc(lerp(F), lerp(MO))
@@ -195,5 +234,5 @@ for wn in args.wn:
     print(f"  {wn:4.1f} {alive*dt:8.2f}s | {np.sqrt((je**2).mean()):8.3f}deg {np.abs(je).max():8.3f}deg {np.sqrt((pe**2).mean()):11.2f}mm | {ratios}" + (f"  (diverged first: {worst})" if alive < T else ""))
     res[f"q_wn{wn:g}"], res[f"pd_wn{wn:g}"] = qs, pd
 if args.out:
-    np.savez(args.out, tau_mj=tau_mj, dof_names=np.array(names), q_ref=q, cop_ref=C, v_belt=np.zeros(3) if v_belt is None else v_belt, **res)
+    np.savez(args.out, frame0=f0, frame1=f1, tau_mj=tau_mj, dof_names=np.array(names), q_ref=q, cop_ref=C, v_belt=np.zeros(3) if v_belt is None else v_belt, **res)
     print("saved", args.out)

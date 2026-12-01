@@ -45,6 +45,10 @@ F, C = z["grf"].astype(np.float64), z["cop"].astype(np.float64)
 dt = float(z["dt"])
 T = q_ref.shape[0]
 sim = np.load(args.sim, allow_pickle=True)
+if "frame0" in sim.files:  # clip_check dropped edge frames
+    f0, f1 = int(sim["frame0"]), int(sim["frame1"])
+    q_ref, F, C = q_ref[f0:f1], F[f0:f1], C[f0:f1]
+    T = q_ref.shape[0]
 if "q_ref" in sim.files:  # reference and cop as used by clip_check (e.g. moved to the belt frame)
     q_ref, C = sim["q_ref"].astype(np.float64), sim["cop_ref"].astype(np.float64)
 wns = args.wn if args.wn is not None else sorted(float(k[4:]) for k in sim.files if k.startswith("q_wn"))
