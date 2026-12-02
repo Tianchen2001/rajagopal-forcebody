@@ -36,6 +36,8 @@ ap.add_argument("--cval", choices=["state", "time"], default="state", help="diag
 ap.add_argument("--cpoint", choices=["moving", "reference"], default="moving", help="diagnostic: attach the wrench to the current attachment point (moves with the body), or to where that point is on the reference at the current frame (world-fixed line of action). time + reference = the original time-indexed wrench")
 ap.add_argument("--cfeat", choices=["full", "slow", "slowpos"], default="full", help="inputs of the contact function. full: foot height, tilt, linear and angular velocity, leg q and qd (20). slow: ankle position relative to the pelvis, pelvis velocity, ankle velocity (9); leaves out the light foot/ankle rotation that the wrench itself drives. slowpos: slow + horizontal position of the pelvis in the ground frame (11), which separates the strides")
 ap.add_argument("--cinterp", choices=["idw", "segment"], default="idw", help="idw: inverse-distance blend of the --cnn nearest data states (mixes strides). segment: find the single nearest data state, then interpolate only along its own piece of trajectory (previous / next frame), so different strides are never blended")
+ap.add_argument("--export", default=None, help="write the paired clip for the RL environment (fb_env.py) to this npz and stop: reference state, paired torques, root residual, knee preload forces, foot wrench about the ankle. Needs --paired and one step per frame")
+ap.add_argument("--lock", choices=["pd", "equality"], default="pd", help="how the coordinates that are constant in the clip (locked in the osim) are held: by the PD at --wn_locked, or by joint equality constraints added to the model at load time (solved implicitly by MuJoCo, no PD on them)")
 ap.add_argument("--cnn", type=int, default=4, help="number of nearest data states blended by the contact function")
 ap.add_argument("--preload", action="store_true", help="knee constraint preload (knee equality stays on): the knee follower joints receive the force inverse dynamics assigns to them, and the knee hinge torque is reduced by the same amount mapped through the coupling slope at the CURRENT knee angle, so the net torque on every ForceBody coordinate is unchanged in any state")
 ap.add_argument("--belt", default="none", choices=["none", "auto"], help="auto: estimate the treadmill belt velocity from the stance feet and move the clip to the belt frame (overground walking)")
@@ -70,6 +72,17 @@ q, qd, qdd, F, C, M, tau, ok = (x[keep] for x in (q, qd, qdd, F, C, M, tau, ok))
 tau_label = tau.copy()   # ForceBody labels, kept because --regen / --paired replace tau with their own feed-forward
 print(f"using frames {f0}..{f1 - 1} of {T} ({f0} dropped at the start, {T - f1} at the end): {(f1 - f0) * dt:.2f} s")
 T = q.shape[0]
+LOCKED_ALL = [i for i in range(6, n) if np.ptp(q[:, i]) < 1e-6]
+if args.lock == "equality" and LOCKED_ALL:
+    spec = mujoco.MjSpec.from_file(args.xml)
+    for i in LOCKED_ALL:
+        e_ = spec.add_equality()
+        e_.type, e_.objtype, e_.name1 = mujoco.mjtEq.mjEQ_JOINT, mujoco.mjtObj.mjOBJ_JOINT, names[i]
+        e_.data[0] = q[0, i]
+        e_.solref, e_.solimp = [0.005, 1.0], [0.9999, 0.9999, 0.001, 0.5, 2.0]
+    m = spec.compile()      # same joints, dofs and ids as before; only the equality list is longer
+    d = mujoco.MjData(m)
+    print(f"locked by joint equality: {', '.join(names[i] for i in LOCKED_ALL)}")
 
 # ---- optional: treadmill -> overground (Galilean change of frame; forces, torques and accelerations are unchanged) ----
 v_belt = None
@@ -429,8 +442,8 @@ if args.contact:
             if load > 0:
                 u_ref = wt @ UR[c][j]
                 e_up = np.zeros(3); e_up[UPA] = 1.0
-                if args.cval == "time":                          # the reference attachment point is known in the ground frame: spring in all three directions
-                    f = f - KS * load * (cref(c, x) - PR[c][t_now]) - CS * load * (v - VR[c][t_now])
+                if args.cval == "time" or args.cfeat == "slowpos":   # the target attachment point is known in the ground frame: spring in all three directions
+                    f = f - KS * load * (cref(c, x) - wt @ PR[c][j]) - CS * load * (v - wt @ VR[c][j])
                 else:
                     f = f - KS * load * (x[UPA] - wt @ XR[c][j]) * e_up - CS * load * (v - wt @ VR[c][j])
                 mom = mom + Rm @ (KR * load * np.cross(u_ref / np.linalg.norm(u_ref), Rm[UPA])) - CR * load * (w - wt @ WR[c][j])
@@ -497,7 +510,7 @@ def reduced_mass():
 
 
 ROT = [i for i in range(n) if i not in (3, 4, 5)]
-LOCKED = [i for i in range(n) if np.ptp(q[:, i]) < 1e-6]
+LOCKED = [] if args.lock == "equality" else [i for i in range(n) if np.ptp(q[:, i]) < 1e-6]
 print(f"\nlocked coordinates (constant in the clip): {', '.join(names[i] for i in LOCKED) or 'none'}")
 print(f"[forward] feed-forward {'paired torques' if args.paired else 'regenerated torques' if args.regen else 'labels'}{' + knee preload' if args.preload else ''} + {'state-dependent contact' if args.contact else 'measured wrench'}, PD wn [Hz] (zeta {args.zeta}), {args.integrator}, dt {h*1e3:.2f} ms, {T*dt:.2f} s")
 print(f"  {'wn':>4} {'survived':>9} | {'joint rms':>10} {'joint max':>10} {'root pos rms':>13} | PD torque rms / label rms: " + " ".join(f"{g:>13}" for g in GROUPS))
@@ -508,6 +521,15 @@ growth_rows = []
 WN_MAX = 0.8 * 0.83 / (2 * np.pi * h)
 wn_locked = min(args.wn_locked, WN_MAX)
 print(f"  (step {h*1e3:.2f} ms: PD frequencies above {WN_MAX:.1f} Hz would be numerically unstable; locked coordinates held at {wn_locked:.1f} Hz)")
+if args.export:
+    assert args.paired and args.substeps == 1, "--export needs --paired and --substeps 1"
+    os.makedirs(os.path.dirname(os.path.abspath(args.export)), exist_ok=True)
+    np.savez(args.export, dt=dt, dof_names=np.array(names), contact_bodies=np.array([str(b) for b in z["contact_bodies"]]), ok=ok, locked=np.array(LOCKED_ALL, dtype=int), wn_locked=wn_locked,
+             q_ref=q, qd_ref=Vs[:, adr], qpos_ref=np.stack([expand(q[t], np.zeros(n))[0] for t in range(T)]), qvel_ref=Vs,
+             tau_ff=tau, fol=np.concatenate([fol_sub[:, 0], fol_sub[-1:, 0]]), foot_force=FW, foot_moment=MF, foot_point=PR, foot_point_kind=args.cref,
+             v_belt=np.zeros(3) if v_belt is None else v_belt, frame0=f0, frame1=f1, preload=args.preload, cop_ref=C)
+    print(f"exported the paired clip ({T} frames, {dt*1e3:.0f} ms, {'with' if args.preload else 'without'} knee preload forces) to {args.export}")
+    raise SystemExit
 for wn in args.wn:
     if wn > WN_MAX:
         print(f"  {wn:4.1f}  skipped: above the stable PD frequency for this step")
