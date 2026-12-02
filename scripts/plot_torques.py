@@ -8,7 +8,7 @@ Default figure, one row per coordinate, four columns:
   4) PD torque of the two runs
 --summary: one figure over all coordinates with rms / max of (variant - label), plus a printed table.
 
-usage: python scripts/plot_torques.py out out/torques.png [--suffix _preload] [--wn 10] [--coords ...] [--t0 0 --t1 2.5] [--summary]
+usage: python scripts/plot_torques.py out out/torques.png [--suffix _preload] [--wn 10] [--coords names or groups: pelvis leg_r leg_l lumbar arm_r arm_l lower upper all] [--t0 0 --t1 2.5] [--summary]
 """
 import argparse
 import os
@@ -50,6 +50,9 @@ names = [str(x) for x in z0["dof_names"]]
 dt, ok, label = float(z0["dt"]), z0["ok"].astype(bool), z0["tau_label"]
 T = len(label)
 t = np.arange(T) * dt
+LOCKED = [nm for i, nm in enumerate(names) if np.ptp(z0["q_ref"][:, i]) < 1e-6]   # constant in the clip (locked in the osim): never plotted
+if LOCKED:
+    print(f"locked coordinates, not plotted: {', '.join(LOCKED)}")
 
 
 def curve(v):
@@ -85,19 +88,22 @@ if args.summary:
     stat = {v: (np.sqrt(np.nanmean((Y[v] - label)[ok]**2, 0)), np.nanmax(np.abs((Y[v] - label)[ok]), 0)) for v in vs_}
     print(f"\nper coordinate, tau_frame_ok frames ({ok.sum()}): label rms | " + " | ".join(f"{v} - label: rms, max, rms / label rms" for v in vs_))
     for i, nm in enumerate(names):
+        if nm in LOCKED:
+            continue
         print(f"  {nm:>18} {lab_rms[i]:8.2f} | " + " | ".join(f"{stat[v][0][i]:7.2f} {stat[v][1][i]:8.2f} {100 * stat[v][0][i] / max(lab_rms[i], 1e-9):6.1f}%" for v in vs_))
-    y = np.arange(len(names))[::-1]
-    fig, ax = plt.subplots(figsize=(9, 0.27 * len(names) + 1.6))
-    ax.scatter(lab_rms, y, s=42, color=INK, zorder=3, label="FB label, rms")
+    free = [i for i, nm in enumerate(names) if nm not in LOCKED]
+    y = np.arange(len(free))[::-1]
+    fig, ax = plt.subplots(figsize=(9, 0.27 * len(free) + 1.6))
+    ax.scatter(lab_rms[free], y, s=42, color=INK, zorder=3, label="FB label, rms")
     for k, v in enumerate(vs_):
         off = (k - (len(vs_) - 1) / 2) * 0.28
-        ax.hlines(y + off, stat[v][0], stat[v][1], color=COLOR[v], lw=1.2, zorder=2)
-        ax.scatter(stat[v][0], y + off, s=42, color=COLOR[v], zorder=3, label=f"{v} minus label, rms")
-        ax.scatter(stat[v][1], y + off, s=42, facecolors="white", edgecolors=COLOR[v], linewidths=1.5, zorder=3, label=f"{v} minus label, max")
+        ax.hlines(y + off, stat[v][0][free], stat[v][1][free], color=COLOR[v], lw=1.2, zorder=2)
+        ax.scatter(stat[v][0][free], y + off, s=42, color=COLOR[v], zorder=3, label=f"{v} minus label, rms")
+        ax.scatter(stat[v][1][free], y + off, s=42, facecolors="white", edgecolors=COLOR[v], linewidths=1.5, zorder=3, label=f"{v} minus label, max")
     ax.set_xscale("log")
     ax.set_yticks(y)
-    ax.set_yticklabels(names, fontsize=8, color=INK)
-    ax.set_ylim(-0.8, len(names) - 0.2)
+    ax.set_yticklabels([names[i] for i in free], fontsize=8, color=INK)
+    ax.set_ylim(-0.8, len(free) - 0.2)
     ax.set_xlabel("torque [N·m]  (pelvis_tx / ty / tz: force [N]), log scale", color=MUTED)
     ax.grid(axis="x", which="both", color=GRID, lw=0.6)
     ax.grid(axis="y", color="#f3f3f3", lw=0.6)
@@ -125,7 +131,17 @@ for v in ("labels", "paired"):
     FF[v] = runs[v]["tau_ff"]
     PD[v] = np.full_like(FF[v], np.nan)
     PD[v][:-1] = runs[v][key][1:]      # clip_check stores the PD torque of step t at index t + 1
-coords = [c for c in args.coords if c in names]
+SETS = {"pelvis": names[:6],
+        "leg_r": [nm for nm in names if nm.endswith("_r") and nm.split("_")[0] in ("hip", "knee", "ankle", "subtalar", "mtp")],
+        "leg_l": [nm for nm in names if nm.endswith("_l") and nm.split("_")[0] in ("hip", "knee", "ankle", "subtalar", "mtp")],
+        "lumbar": [nm for nm in names if nm.startswith("lumbar")],
+        "arm_r": [nm for nm in names if nm.endswith("_r") and nm.split("_")[0] in ("arm", "elbow", "pro", "wrist")],
+        "arm_l": [nm for nm in names if nm.endswith("_l") and nm.split("_")[0] in ("arm", "elbow", "pro", "wrist")]}
+SETS["lower"] = SETS["pelvis"] + SETS["leg_r"] + SETS["leg_l"]
+SETS["upper"] = SETS["lumbar"] + SETS["arm_r"] + SETS["arm_l"]
+SETS["all"] = names
+args.coords = [c for x in args.coords for c in SETS.get(x, [x])]     # group names expand to their coordinates
+coords = [c for c in args.coords if c in names and c not in LOCKED]
 for c in args.coords:
     if c not in names:
         print(f"unknown coordinate {c}; available: {', '.join(names)}")
