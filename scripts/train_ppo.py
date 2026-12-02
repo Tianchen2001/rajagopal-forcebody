@@ -19,6 +19,7 @@ from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.logger import configure
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecMonitor, VecNormalize
 
+from rajagopal_forcebody.contact_env import FBContactEnv
 from rajagopal_forcebody.env import FBTrackEnv
 
 ap = argparse.ArgumentParser()
@@ -40,6 +41,9 @@ ap.add_argument("--wn_min", type=float, default=3.0)
 ap.add_argument("--pd_angle", type=float, default=0.3, help="lambda_var: target offset [rad] that should produce the largest paired torque of a joint")
 ap.add_argument("--rate_w", type=float, default=0.0, help="weight of action_rate_l2 = sum over joints of the squared action change (0 = off; 0.02 is the mjlab tracking weight on this reward scale)")
 ap.add_argument("--no_last_action", action="store_true", help="leave the previous action out of the observation (as in the first run)")
+ap.add_argument("--ground", default="none", choices=["none", "contact"], help="none: foot wrench by time only (the runs so far). contact: FBContactEnv, the same wrench plus a solver-based vertical support under each loaded ankle (exact on the reference)")
+ap.add_argument("--tc", type=float, default=0.02, help="--ground contact: time constant of the contact [s]")
+ap.add_argument("--rho", type=float, default=0.9, help="--ground contact: share of the measured vertical force the contact carries on the reference")
 ap.add_argument("--term_rot", type=float, default=1.0)
 ap.add_argument("--term_pos", type=float, default=0.5)
 ap.add_argument("--horizon", type=int, default=500)
@@ -58,8 +62,13 @@ env_kw = dict(xml=args.xml, clip=args.clip, action_mode=args.action_mode, target
               term_rot=args.term_rot, term_pos=args.term_pos, horizon=args.horizon)
 
 
+ground = dict(kind=args.ground, tc=args.tc, rho=args.rho)
+
+
 def make(rank, **over):
     def f():
+        if ground["kind"] == "contact":
+            return FBContactEnv(seed=args.seed * 1000 + rank, tc=ground["tc"], rho=ground["rho"], **{**env_kw, **over})
         return FBTrackEnv(seed=args.seed * 1000 + rank, **{**env_kw, **over})
     return f
 
@@ -127,6 +136,7 @@ if __name__ == "__main__":
         saved = json.load(open(os.path.join(run, "args.json")))
         for k in ("action_mode", "target_base", "lock", "ck", "wn", "pd_kind", "pd_angle", "wn_min", "act_frac", "rate_w"):   # (keys below)   # runs made before the last three options existed used the lambda PD
             env_kw[k] = tuple(saved[k]) if k == "ck" else saved.get(k, {"pd_kind": "lambda", "pd_angle": 0.3, "wn_min": 3.0, "act_frac": 0.05, "rate_w": 0.0}.get(k))
+        ground.update(kind=saved.get("ground", "none"), tc=saved.get("tc", 0.02), rho=saved.get("rho", 0.9))       # runs made before this option had no ground model
         env_kw["obs_last_action"] = not saved.get("no_last_action", True)      # runs made before this option had no previous action in the observation
         venv = VecNormalize.load(os.path.join(run, "vecnormalize.pkl"), DummyVecEnv([make(0, rsi=False, horizon=10**9)]))
         venv.training = False
