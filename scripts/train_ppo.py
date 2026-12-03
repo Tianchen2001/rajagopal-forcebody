@@ -16,7 +16,7 @@ import numpy as np
 import torch
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import BaseCallback
-from stable_baselines3.common.logger import configure
+from stable_baselines3.common.logger import CSVOutputFormat, configure, filter_excluded_keys
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecMonitor, VecNormalize
 
 from rajagopal_forcebody.contact_env import FBContactEnv
@@ -44,11 +44,13 @@ ap.add_argument("--no_last_action", action="store_true", help="leave the previou
 ap.add_argument("--ground", default="none", choices=["none", "contact"], help="none: foot wrench by time only (the runs so far). contact: FBContactEnv, the same wrench plus a solver-based vertical support under each loaded ankle (exact on the reference)")
 ap.add_argument("--tc", type=float, default=0.02, help="--ground contact: time constant of the contact [s]")
 ap.add_argument("--rho", type=float, default=0.9, help="--ground contact: share of the measured vertical force the contact carries on the reference")
+ap.add_argument("--solimp", type=float, nargs=5, default=[0.001, 0.95, 0.005, 0.5, 2.0], help="--ground contact: impedance of the contact; the default ramps up from zero over 5 mm so the support engages smoothly")
 ap.add_argument("--term_rot", type=float, default=1.0)
 ap.add_argument("--term_pos", type=float, default=0.5)
 ap.add_argument("--horizon", type=int, default=500)
 ap.add_argument("--log_std", type=float, default=-2.0, help="initial log standard deviation of the action noise")
 ap.add_argument("--lr", type=float, default=3e-4)
+ap.add_argument("--resume", action="store_true", help="continue the run --name for another --steps environment steps: environment settings, policy, optimizer state and observation normalization are taken from the run folder; only --steps, --n_envs and --lr are read from the command line")
 ap.add_argument("--eval", action="store_true")
 ap.add_argument("--where", action="store_true", help="with --eval: start every 10 frames and report where in the gait the episodes end and which coordinate fails")
 ap.add_argument("--bench", action="store_true", help="time the environments and the policy for a few hundred steps and exit")
@@ -62,13 +64,13 @@ env_kw = dict(xml=args.xml, clip=args.clip, action_mode=args.action_mode, target
               term_rot=args.term_rot, term_pos=args.term_pos, horizon=args.horizon)
 
 
-ground = dict(kind=args.ground, tc=args.tc, rho=args.rho)
+ground = dict(kind=args.ground, tc=args.tc, rho=args.rho, solimp=tuple(args.solimp))
 
 
 def make(rank, **over):
     def f():
         if ground["kind"] == "contact":
-            return FBContactEnv(seed=args.seed * 1000 + rank, tc=ground["tc"], rho=ground["rho"], **{**env_kw, **over})
+            return FBContactEnv(seed=args.seed * 1000 + rank, tc=ground["tc"], rho=ground["rho"], solimp=ground["solimp"], **{**env_kw, **over})
         return FBTrackEnv(seed=args.seed * 1000 + rank, **{**env_kw, **over})
     return f
 
@@ -94,6 +96,43 @@ class EpInfo(BaseCallback):
             self.model.get_vec_normalize_env().save(os.path.join(run, "vecnormalize.pkl"))
 
 
+class SortedCSV(CSVOutputFormat):
+    """progress.csv with a fixed column order. The stock writer adds new columns in the iteration order of a Python set, which
+    changes from one process to the next, so every run had its columns in a different order."""
+
+    def write(self, key_values, key_excluded, step=0):
+        key_values = filter_excluded_keys(key_values, key_excluded, "csv")
+        extra = sorted(key_values.keys() - set(self.keys))
+        if extra:
+            self.keys.extend(extra)
+            self.file.seek(0)
+            lines = self.file.readlines()
+            self.file.seek(0)
+            self.file.write(",".join(self.keys) + "\n")
+            for line in lines[1:]:
+                self.file.write(line[:-1] + self.separator * len(extra) + "\n")
+        self.file.write(",".join("" if key_values.get(k) is None else str(key_values[k]) for k in self.keys) + "\n")
+        self.file.flush()
+
+
+def make_logger():
+    lg = configure(run, ["stdout", "csv"])
+    for fmt in lg.output_formats:
+        if isinstance(fmt, CSVOutputFormat):
+            fmt.__class__ = SortedCSV
+    return lg
+
+
+def restore_env():
+    """environment settings of an existing run (options added later fall back to what the run was made with)"""
+    saved = json.load(open(os.path.join(run, "args.json")))
+    for k in ("action_mode", "target_base", "lock", "ck", "wn", "pd_kind", "pd_angle", "wn_min", "act_frac", "rate_w"):
+        env_kw[k] = tuple(saved[k]) if k == "ck" else saved.get(k, {"pd_kind": "lambda", "pd_angle": 0.3, "wn_min": 3.0, "act_frac": 0.05, "rate_w": 0.0}.get(k))
+    ground.update(kind=saved.get("ground", "none"), tc=saved.get("tc", 0.02), rho=saved.get("rho", 0.9), solimp=tuple(saved.get("solimp", [0.9, 0.95, 0.001, 0.5, 2.0])))   # contact runs made before --solimp existed used the stock impedance       # runs made before this option had no ground model
+    env_kw["obs_last_action"] = not saved.get("no_last_action", True)      # runs made before this option had no previous action in the observation
+    return saved
+
+
 if __name__ == "__main__":
     torch.set_num_threads(args.torch_threads)
     if args.bench:
@@ -116,7 +155,30 @@ if __name__ == "__main__":
         print(f"{args.n_envs} envs: environments {t_env*1e3:.2f} ms per vector step, policy {t_pol*1e3:.2f} ms per vector step -> about {args.n_envs / (t_env + t_pol):.0f} steps/s while collecting")
         venv.close()
         raise SystemExit
-    if not args.eval:
+    if args.resume:
+        import shutil
+
+        saved = restore_env()
+        for k in ("term_rot", "term_pos", "horizon"):
+            env_kw[k] = saved.get(k, env_kw[k])
+        venv = SubprocVecEnv([make(i) for i in range(args.n_envs)]) if args.n_envs > 1 else DummyVecEnv([make(0)])
+        venv = VecNormalize.load(os.path.join(run, "vecnormalize.pkl"), VecMonitor(venv))
+        venv.training, venv.norm_reward = True, False
+        model = PPO.load(os.path.join(run, "model"), env=venv, device="cpu", custom_objects=dict(learning_rate=args.lr))
+        part = 1
+        while os.path.exists(os.path.join(run, f"progress_part{part}.csv")):
+            part += 1
+        if os.path.exists(os.path.join(run, "progress.csv")):       # the logger starts a new progress.csv: keep the earlier one
+            shutil.move(os.path.join(run, "progress.csv"), os.path.join(run, f"progress_part{part}.csv"))
+        shutil.copy(os.path.join(run, "model.zip"), os.path.join(run, f"model_part{part}.zip"))
+        shutil.copy(os.path.join(run, "vecnormalize.pkl"), os.path.join(run, f"vecnormalize_part{part}.pkl"))
+        model.set_logger(make_logger())
+        print(f"resuming {run} at {model.num_timesteps} steps for another {int(args.steps)} ({args.n_envs} envs); earlier log and model kept as progress_part{part}.csv, model_part{part}.zip, vecnormalize_part{part}.pkl")
+        model.learn(total_timesteps=int(args.steps), callback=EpInfo(), reset_num_timesteps=False)
+        model.save(os.path.join(run, "model"))
+        venv.save(os.path.join(run, "vecnormalize.pkl"))
+        venv.close()
+    elif not args.eval:
         json.dump(vars(args), open(os.path.join(run, "args.json"), "w"), indent=1)
         venv = SubprocVecEnv([make(i) for i in range(args.n_envs)]) if args.n_envs > 1 else DummyVecEnv([make(0)])
         venv = VecNormalize(VecMonitor(venv), norm_obs=True, norm_reward=False, clip_obs=10.0)
@@ -124,7 +186,7 @@ if __name__ == "__main__":
         model = PPO("MlpPolicy", venv, n_steps=n_steps, batch_size=max(256, args.n_envs * n_steps // 4), n_epochs=5, gamma=0.99, gae_lambda=0.95, learning_rate=args.lr,
                     clip_range=0.2, ent_coef=0.0, max_grad_norm=1.0, seed=args.seed, device="cpu", verbose=1,
                     policy_kwargs=dict(net_arch=dict(pi=[512, 256, 128], vf=[512, 256, 128]), activation_fn=torch.nn.ELU, log_std_init=args.log_std))
-        model.set_logger(configure(run, ["stdout", "csv"]))
+        model.set_logger(make_logger())
         print(f"run {run}: {args.n_envs} envs, {venv.observation_space.shape[0]} observations, {venv.action_space.shape[0]} actions, action mode {args.action_mode}"
               + (f" (base {args.target_base}, {args.wn:g} Hz)" if args.action_mode == "pd" else "") + f", lock {args.lock}, spring {args.ck}")
         print("  watch rollout/ep_len_mean (steps of 10 ms survived, at most the horizon) and rollout/ep_rew_mean")
@@ -133,11 +195,7 @@ if __name__ == "__main__":
         venv.save(os.path.join(run, "vecnormalize.pkl"))
         venv.close()
     else:
-        saved = json.load(open(os.path.join(run, "args.json")))
-        for k in ("action_mode", "target_base", "lock", "ck", "wn", "pd_kind", "pd_angle", "wn_min", "act_frac", "rate_w"):   # (keys below)   # runs made before the last three options existed used the lambda PD
-            env_kw[k] = tuple(saved[k]) if k == "ck" else saved.get(k, {"pd_kind": "lambda", "pd_angle": 0.3, "wn_min": 3.0, "act_frac": 0.05, "rate_w": 0.0}.get(k))
-        ground.update(kind=saved.get("ground", "none"), tc=saved.get("tc", 0.02), rho=saved.get("rho", 0.9))       # runs made before this option had no ground model
-        env_kw["obs_last_action"] = not saved.get("no_last_action", True)      # runs made before this option had no previous action in the observation
+        restore_env()
         venv = VecNormalize.load(os.path.join(run, "vecnormalize.pkl"), DummyVecEnv([make(0, rsi=False, horizon=10**9)]))
         venv.training = False
         model = PPO.load(os.path.join(run, "model"), device="cpu")

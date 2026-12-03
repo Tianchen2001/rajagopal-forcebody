@@ -24,7 +24,7 @@ OFF = -100.0   # plane height used to switch a contact off
 
 
 class FBContactEnv(FBTrackEnv):
-    def __init__(self, xml, clip, tc=0.02, rho=0.9, mu=0.0, radius=0.01, point="ankle", **kw):
+    def __init__(self, xml, clip, tc=0.02, rho=0.9, mu=0.0, radius=0.01, point="ankle", solimp=(0.001, 0.95, 0.005, 0.5, 2.0), **kw):
         super().__init__(xml, clip, **kw)
         z = np.load(clip, allow_pickle=True)
         cop = z["cop_ref"]
@@ -39,7 +39,7 @@ class FBContactEnv(FBTrackEnv):
         quat = [np.sqrt(0.5), -np.sqrt(0.5), 0.0, 0.0] if UP == 1 else [1.0, 0.0, 0.0, 0.0]     # plane normal along the vertical axis
         for c, bname in enumerate(str(b) for b in z["contact_bodies"]):
             bit = 2 << c
-            common = dict(condim=3 if mu > 0 else 1, friction=[max(mu, 1e-6), 0.005, 0.0001], solref=[tc, 1.0], solimp=[0.9, 0.95, 0.001, 0.5, 2.0])   # mu = 0: normal force only
+            common = dict(condim=3 if mu > 0 else 1, friction=[max(mu, 1e-6), 0.005, 0.0001], solref=[tc, 1.0], solimp=list(solimp))   # mu = 0: normal force only
             spec.worldbody.add_geom(name=f"fb_plane_{c}", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[5.0, 5.0, 0.1], quat=quat, contype=0, conaffinity=bit, rgba=[0.5, 0.5, 0.5, 0.2], **common)
             spec.body(bname).add_geom(name=f"fb_point_{c}", type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[radius, 0, 0], contype=bit, conaffinity=0, rgba=[0.9, 0.2, 0.2, 1], **common)
         m_old = self.m
